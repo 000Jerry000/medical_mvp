@@ -1,0 +1,194 @@
+// ストレスチェック クラウド — データモデル
+//
+// デモ環境では SQLite を使用。本番は PostgreSQL（Supabase / RDS 東京リージョン）を想定し、
+// provider を "postgresql" に変更するだけで移行できるよう、SQLite 固有機能は使用していない。
+// SQLite は enum 非対応のため、区分値は String とし、アプリ層（src/lib/constants.ts）で検証する。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// 提携先（社労士事務所・健診会社・直販）
+model Partner {
+  id        String    @id @default(cuid())
+  name      String
+  kind      String // SHAROUSHI | KENSHIN | DIRECT
+  createdAt DateTime  @default(now())
+  companies Company[]
+}
+
+/// 契約企業（事業場）= テナント
+model Company {
+  id            String   @id @default(cuid())
+  code          String   @unique
+  name          String
+  partnerId     String?
+  partner       Partner? @relation(fields: [partnerId], references: [id])
+  address       String?
+  contactName   String?
+  contractPlan  String   @default("STANDARD")
+  contractState String   @default("ACTIVE") // ACTIVE | SUSPENDED
+  createdAt     DateTime @default(now())
+
+  departments Department[]
+  employees   Employee[]
+  campaigns   Campaign[]
+  assignments CompanyAssignment[]
+  responses   Response[]
+}
+
+model Department {
+  id        String     @id @default(cuid())
+  companyId String
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name      String
+  employees Employee[]
+
+  @@unique([companyId, name])
+}
+
+/// ログインアカウント。role によって画面・権限が決まる。
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  name          String
+  role          String // SYSTEM_ADMIN | IMPLEMENTER | STAFF | EMPLOYEE
+  qualification String? // 実施者の資格: 医師 | 保健師 | 看護師 | 精神保健福祉士 | 公認心理師 | 歯科医師
+  organization  String? // 所属（社労士事務所名・健診会社名など）
+  isActive      Boolean   @default(true)
+  mustChangePw  Boolean   @default(false)
+  lastLoginAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  employee    Employee?
+  assignments CompanyAssignment[]
+  notes       FollowUpNote[]
+  auditLogs   AuditLog[]
+}
+
+/// 実施者・実施事務従事者が担当する企業（テナントへのアクセス権）
+model CompanyAssignment {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId String
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role      String // IMPLEMENTER | STAFF
+  createdAt DateTime @default(now())
+
+  @@unique([userId, companyId])
+}
+
+/// 受検者（従業員）
+model Employee {
+  id           String      @id @default(cuid())
+  userId       String      @unique
+  user         User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  companyId    String
+  company      Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  departmentId String?
+  department   Department? @relation(fields: [departmentId], references: [id])
+  employeeNo   String
+  sex          String // MALE | FEMALE
+  birthYear    Int?
+  responses    Response[]
+
+  @@unique([companyId, employeeNo])
+}
+
+/// 実施回（例: 2026年度ストレスチェック）
+model Campaign {
+  id               String     @id @default(cuid())
+  companyId        String
+  company          Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  name             String
+  questionnaire    String // BJSQ57 | BJSQ80
+  highStressMethod String     @default("SUM") // SUM（合計点数） | CONVERTED（素点換算表）
+  startsAt         DateTime
+  endsAt           DateTime
+  status           String     @default("OPEN") // DRAFT | OPEN | CLOSED
+  createdAt        DateTime   @default(now())
+  responses        Response[]
+  mails            MailLog[]
+}
+
+/// 受検データ。回答・個人結果の詳細は AES-256-GCM で暗号化して保存する。
+model Response {
+  id         String   @id @default(cuid())
+  campaignId String
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  companyId  String // テナント分離のための冗長キー
+  company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  status       String    @default("NOT_STARTED") // NOT_STARTED | IN_PROGRESS | SUBMITTED
+  answersEnc   String? // 暗号化済み回答 JSON（途中保存を含む）
+  progress     Int       @default(0) // 回答済み項目数
+  startedAt    DateTime?
+  submittedAt  DateTime?
+
+  // ---- 判定結果（実施者のみ閲覧可。事業者へは本人同意がある場合のみ） ----
+  resultEnc    String? // 暗号化済み 個人結果詳細 JSON
+  isHighStress Boolean?
+
+  // ---- 本人の同意・申出 ----
+  consentToShare      Boolean   @default(false)
+  consentAt           DateTime?
+  interviewRequested  Boolean   @default(false)
+  interviewRequestedAt DateTime?
+
+  // ---- 実施者による面接指導勧奨ステータス ----
+  followUpStatus String  @default("NONE") // NONE | TO_RECOMMEND | RECOMMENDED | APPLIED | SCHEDULED | COMPLETED | DECLINED
+  notes          FollowUpNote[]
+
+  @@unique([campaignId, employeeId])
+  @@index([companyId])
+}
+
+/// 実施者の対応メモ
+model FollowUpNote {
+  id         String   @id @default(cuid())
+  responseId String
+  response   Response @relation(fields: [responseId], references: [id], onDelete: Cascade)
+  authorId   String
+  author     User     @relation(fields: [authorId], references: [id])
+  bodyEnc    String // 暗号化済みメモ本文
+  createdAt  DateTime @default(now())
+}
+
+/// 送信メールのログ（デモでは実送信せずここに記録する）
+model MailLog {
+  id         String    @id @default(cuid())
+  companyId  String
+  campaignId String?
+  campaign   Campaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  toEmail    String
+  toName     String
+  subject    String
+  body       String
+  kind       String // REMINDER | INVITATION | INTERVIEW_GUIDE
+  sentById   String?
+  createdAt  DateTime  @default(now())
+}
+
+/// 監査ログ（個人結果へのアクセス・権限操作を記録）
+model AuditLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id])
+  action     String
+  companyId  String?
+  targetType String?
+  targetId   String?
+  detail     String?
+  createdAt  DateTime @default(now())
+
+  @@index([companyId])
+}
