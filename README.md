@@ -9,13 +9,14 @@
 
 ## 1. すぐに動かす
 
-前提: Node.js 20 以上（動作確認は v26）。DB はローカルの SQLite ファイルを使うため、追加のサーバーは不要です。
+前提: Node.js 20 以上（動作確認は v26）と PostgreSQL です。
+PostgreSQL は Neon または Supabase の無料プラン（東京リージョン）を推奨します。ローカルの PostgreSQL でも動きます。
 
 ```bash
 npm install
-cp .env.example .env            # SESSION_SECRET と DATA_ENCRYPTION_KEY を設定（下記コマンドで生成）
-node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
-npm run setup                   # DB 作成 + モックデータ投入
+cp .env.example .env            # DATABASE_URL / DIRECT_URL / SESSION_SECRET / DATA_ENCRYPTION_KEY を設定
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"   # 鍵の生成
+npm run setup                   # テーブル作成 + モックデータ投入
 npm run dev                     # http://localhost:3000
 ```
 
@@ -47,6 +48,30 @@ npm run dev                     # http://localhost:3000
 | 合同会社ひかり設計 | 直接契約 | 12 | 57項目 | 実施中（受検者 10 人未満） |
 
 回答は部署ごとの職場環境の傾向を反映して生成しています。部署間で判定図に差が出ます。
+
+---
+
+## 1-2. Vercel へのデプロイ
+
+1. Vercel ダッシュボードで **Storage → Create Database → Neon** を選び、リージョン **AWS ap-northeast-1（東京）** で作成します。
+   - Supabase を使う場合は、東京リージョンでプロジェクトを作成します。
+2. 手元の `.env` に接続文字列を設定し、`npm run setup` でテーブル作成とモックデータ投入を行います。
+   - `DATABASE_URL` にはプーリング経由の接続を指定します（Neon は `-pooler` 付きのホスト、Supabase は port 6543 に `?pgbouncer=true` を付与）。
+   - `DIRECT_URL` には直接接続を指定します（Neon は `-pooler` なし、Supabase は port 5432）。
+3. GitHub にプッシュし、Vercel の **Add New → Project** からリポジトリを取り込みます。
+4. **Environment Variables** に次の 4 つを設定し、Deploy します。
+
+| 変数 | 値 |
+|---|---|
+| `DATABASE_URL` | プーリング経由の接続文字列 |
+| `DIRECT_URL` | 直接接続の接続文字列 |
+| `SESSION_SECRET` | 新しいランダム値 |
+| `DATA_ENCRYPTION_KEY` | **seed を投入したときの `.env` と同じ値**（異なると暗号化データを復号できません） |
+
+- サーバー処理は `vercel.json` で東京リージョン（`hnd1`）に固定しています。DB と同じリージョンになります。
+- ビルド時に `prisma generate` が自動で実行されます。
+- 閲覧者を限定する場合は **Settings → Deployment Protection** でパスワード保護を有効にしてください。
+- デモの前には、手元で `npm run db:seed` を実行してデータを初期状態に戻してください。
 
 ---
 
@@ -150,12 +175,12 @@ src/
   app/staff/             実施事務従事者画面
   app/admin/             システム運営管理者画面
   app/api/companies/[id]/  CSV 出力（集団分析・受検状況・個人結果）
-prisma/schema.prisma     データモデル（SQLite → PostgreSQL へ provider の変更だけで移行可能）
+prisma/schema.prisma     データモデル（PostgreSQL）
 prisma/seed.ts           モックデータ
 scripts/                 E2E テスト・突合用データ出力
 ```
 
-技術スタック: Next.js 16（App Router / Server Actions）、TypeScript、Tailwind CSS 4、Prisma、Zod、jose、bcryptjs、Vitest、Puppeteer。
+技術スタック: Next.js 16（App Router / Server Actions）、TypeScript、Tailwind CSS 4、Prisma + PostgreSQL、Zod、jose、bcryptjs、Vitest、Puppeteer。ホスティングは Vercel（東京リージョン）。
 
 ### E2E テストの実行
 ```bash

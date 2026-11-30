@@ -1,16 +1,18 @@
 // ストレスチェック クラウド — データモデル
 //
-// デモ環境では SQLite を使用。本番は PostgreSQL（Supabase / RDS 東京リージョン）を想定し、
-// provider を "postgresql" に変更するだけで移行できるよう、SQLite 固有機能は使用していない。
-// SQLite は enum 非対応のため、区分値は String とし、アプリ層（src/lib/constants.ts）で検証する。
+// PostgreSQL（Neon / Supabase / RDS の東京リージョン）を使用する。
+//   DATABASE_URL : アプリ実行時の接続（コネクションプーリング経由）
+//   DIRECT_URL   : スキーマ反映（prisma db push / migrate）用の直接接続
+// 区分値は DB の enum ではなく String とし、アプリ層（src/lib/constants.ts）で検証する。
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 /// 提携先（社労士事務所・健診会社・直販）
