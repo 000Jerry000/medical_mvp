@@ -32,6 +32,19 @@ const ACTION_LABEL: Record<string, string> = {
   ACCOUNT_CREATED: "アカウント発行",
   ACCOUNT_DISABLED: "アカウント停止",
   ACCOUNT_ENABLED: "アカウント再開",
+  LINK_OPENED: "個人専用URLで入室",
+  LINK_RESENT: "個人専用URLの個別再送",
+  LINK_SELF_RESEND: "本人によるURL再送信",
+  LINK_REISSUED: "個人専用URLの再発行（旧URL無効化）",
+  INVITATION_SENT: "受検案内メール送信",
+  EMPLOYEE_EMAIL_CORRECTED: "受検者メールアドレス修正",
+  CONTRACT_UPDATED: "契約内容の変更",
+  PASSWORD_SET: "パスワード初期設定",
+  PASSWORD_RESET: "パスワード再設定",
+  PASSWORD_RESET_REQUESTED: "パスワード再設定の受付",
+  ACCOUNT_SETUP_RESENT: "設定メール再送",
+  API_KEY_ISSUED: "API キー発行",
+  API_KEY_REVOKED: "API キー失効",
 };
 
 export default async function AuditPage() {

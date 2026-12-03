@@ -7,6 +7,9 @@
  *    高ストレス該当の有無も「結果」に含まれる。
  *  - 面接指導の申出をした場合は、結果の事業者提供に同意したものとみなされる。
  *  - システム運営管理者は契約・アカウント管理のみを行い、個人結果にはアクセスしない。
+ *  - 受検者は個人専用 URL（実施回ごとに発行）でのみ利用でき、その実施回のデータにしかアクセスできない。
+ *  - 個人専用 URL は本人のメールアドレスにのみ送信する。誰の画面にも URL を表示しない
+ *    （実施事務従事者が URL を入手すると、本人になりすまして結果を閲覧できてしまうため）。
  *
  * 画面・API・CSV 出力のすべてがこの関数群を通して判定する。
  */
@@ -19,10 +22,13 @@ export type Actor = {
   companyIds: string[];
   /** 受検者の場合の employeeId */
   employeeId?: string | null;
+  /** 受検者の場合、個人専用 URL が対象とする実施回 */
+  campaignId?: string | null;
 };
 
 export type ResponseScope = {
   companyId: string;
+  campaignId: string;
   employeeId: string;
   consentToShare: boolean;
   interviewRequested: boolean;
@@ -43,7 +49,7 @@ export function employerMayReceive(r: Pick<ResponseScope, "consentToShare" | "in
 export function canViewIndividualResult(actor: Actor, r: ResponseScope): boolean {
   switch (actor.role) {
     case "EMPLOYEE":
-      return !!actor.employeeId && actor.employeeId === r.employeeId;
+      return !!actor.employeeId && actor.employeeId === r.employeeId && !!actor.campaignId && actor.campaignId === r.campaignId;
     case "IMPLEMENTER":
       return actor.companyIds.includes(r.companyId);
     case "STAFF":
@@ -71,4 +77,23 @@ export function canManageFollowUp(actor: Actor, companyId: string): boolean {
 /** 受検リマインドを送信できるか */
 export function canSendReminder(actor: Actor, companyId: string): boolean {
   return (actor.role === "IMPLEMENTER" || actor.role === "STAFF") && actor.companyIds.includes(companyId);
+}
+
+/** 個人専用 URL の（再）送信を依頼できるか。URL 自体は誰にも表示せず、本人の登録アドレスにのみ送る。 */
+export function canResendExamLink(actor: Actor, companyId: string): boolean {
+  if (actor.role === "SYSTEM_ADMIN") return true;
+  return (actor.role === "IMPLEMENTER" || actor.role === "STAFF") && actor.companyIds.includes(companyId);
+}
+
+/**
+ * 受検者のメールアドレスを修正できるか。
+ * - システム運営管理者: 常に可
+ * - 実施事務従事者: 担当企業で、かつ当該実施回の回答がまだ始まっていない受検者のみ可。
+ *   回答・結果が存在する受検者のアドレスを事業者側が書き換えられると、
+ *   自分宛てに URL を送らせて結果や回答を閲覧できてしまうため。
+ */
+export function canCorrectEmployeeEmail(actor: Actor, companyId: string, responseStatus: string | null | undefined): boolean {
+  if (actor.role === "SYSTEM_ADMIN") return true;
+  if (actor.role !== "STAFF" || !actor.companyIds.includes(companyId)) return false;
+  return !responseStatus || responseStatus === "NOT_STARTED";
 }

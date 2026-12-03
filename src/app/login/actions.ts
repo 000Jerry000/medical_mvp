@@ -33,9 +33,10 @@ export async function login(_prev: LoginState, formData: FormData): Promise<Logi
 
   const user = await prisma.user.findUnique({ where: { email } });
   // ユーザーの存在有無で応答時間が変わらないよう、存在しない場合もハッシュ比較を行う
+  // 受検者はパスワードを持たない（passwordHash = null → 常に失敗）
   const ok = await bcrypt.compare(parsed.data.password, user?.passwordHash ?? DUMMY_HASH);
 
-  if (!user || !ok || !user.isActive) {
+  if (!user || !ok || !user.isActive || !user.passwordHash || user.role === "EMPLOYEE") {
     const f = failures.get(email) ?? { count: 0, until: 0 };
     f.count += 1;
     if (f.count >= MAX_FAILURES) {
@@ -59,4 +60,19 @@ export async function logout() {
   if (s) await audit(s.userId, "LOGOUT");
   await destroySession();
   redirect("/login");
+}
+
+/**
+ * デモ専用（DEMO_MODE=true のときだけ有効）: 受検者の個人専用 URL を発行して開く。
+ * 本番では受検者の URL はメールでのみ届き、画面から取得する手段はない。
+ */
+export async function openDemoEmployeeLink(email: string) {
+  if (process.env.DEMO_MODE !== "true") redirect("/login");
+  const { getOrIssueLink, enterWithToken } = await import("@/server/links");
+  const user = await prisma.user.findUnique({ where: { email }, include: { employee: true } });
+  if (!user?.employee) redirect("/login");
+  const campaign = await prisma.campaign.findFirst({ where: { companyId: user.employee.companyId }, orderBy: { startsAt: "desc" } });
+  if (!campaign) redirect("/login");
+  const link = await getOrIssueLink(user.employee.id, campaign.id, campaign.companyId);
+  redirect(await enterWithToken(link.token));
 }

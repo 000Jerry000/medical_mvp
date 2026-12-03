@@ -7,6 +7,7 @@ import { audit, requireRole } from "@/lib/auth";
 import { encryptJson } from "@/lib/crypto";
 import { isComplete, sanitizeAnswers } from "@/lib/stresscheck/questionnaires";
 import { scoreResponse } from "@/lib/stresscheck/scoring";
+import { isAnswerable } from "@/lib/campaign";
 
 /** 本人の、実施中の実施回に属する、未提出の受検データのみ操作可能 */
 async function loadOwnOpenResponse(responseId: string) {
@@ -15,14 +16,14 @@ async function loadOwnOpenResponse(responseId: string) {
     where: { id: responseId },
     include: { campaign: true, employee: true },
   });
-  if (!response || response.employeeId !== user.employeeId) throw new Error("NOT_FOUND");
+  if (!response || response.employeeId !== user.employeeId || response.campaignId !== user.campaignId) throw new Error("NOT_FOUND");
   return { user, response };
 }
 
 export async function saveProgress(responseId: string, rawAnswers: unknown): Promise<{ ok: boolean; savedAt?: string; error?: string }> {
   const { response } = await loadOwnOpenResponse(responseId);
   if (response.status === "SUBMITTED") return { ok: false, error: "提出済みです" };
-  if (response.campaign.status !== "OPEN") return { ok: false, error: "実施期間外です" };
+  if (!isAnswerable(response.campaign)) return { ok: false, error: "実施期間外です" };
   const answers = sanitizeAnswers(response.campaign.questionnaire, rawAnswers);
   await prisma.response.update({
     where: { id: response.id },
@@ -39,7 +40,7 @@ export async function saveProgress(responseId: string, rawAnswers: unknown): Pro
 export async function submitResponse(responseId: string, rawAnswers: unknown): Promise<{ ok: false; error: string } | never> {
   const { user, response } = await loadOwnOpenResponse(responseId);
   if (response.status === "SUBMITTED") redirect(`/employee/result/${response.id}`);
-  if (response.campaign.status !== "OPEN") return { ok: false, error: "実施期間外のため提出できません" };
+  if (!isAnswerable(response.campaign)) return { ok: false, error: "実施期間外のため提出できません" };
   const q = response.campaign.questionnaire;
   const answers = sanitizeAnswers(q, rawAnswers);
   if (!isComplete(q, answers)) return { ok: false, error: "未回答の項目があります" };
@@ -67,7 +68,7 @@ export async function submitResponse(responseId: string, rawAnswers: unknown): P
 export async function setConsent(responseId: string, consent: boolean) {
   const user = await requireRole("EMPLOYEE");
   const r = await prisma.response.findUnique({ where: { id: responseId } });
-  if (!r || r.employeeId !== user.employeeId || r.status !== "SUBMITTED") throw new Error("NOT_FOUND");
+  if (!r || r.employeeId !== user.employeeId || r.campaignId !== user.campaignId || r.status !== "SUBMITTED") throw new Error("NOT_FOUND");
   await prisma.response.update({
     where: { id: r.id },
     data: { consentToShare: consent, consentAt: consent ? new Date() : null },
@@ -80,7 +81,7 @@ export async function setConsent(responseId: string, consent: boolean) {
 export async function requestInterview(responseId: string) {
   const user = await requireRole("EMPLOYEE");
   const r = await prisma.response.findUnique({ where: { id: responseId } });
-  if (!r || r.employeeId !== user.employeeId || r.status !== "SUBMITTED" || !r.isHighStress) throw new Error("NOT_FOUND");
+  if (!r || r.employeeId !== user.employeeId || r.campaignId !== user.campaignId || r.status !== "SUBMITTED" || !r.isHighStress) throw new Error("NOT_FOUND");
   if (r.interviewRequested) return;
   await prisma.response.update({
     where: { id: r.id },

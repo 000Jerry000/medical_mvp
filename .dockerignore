@@ -1,0 +1,9 @@
+node_modules
+.next
+.git
+.env*
+!.env.example
+.local-pg
+scripts/e2e/shots
+verification
+*.tsbuildinfo

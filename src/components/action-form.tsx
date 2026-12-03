@@ -61,3 +61,17 @@ export function Field({ label, children, hint }: { label: string; children: Reac
     </label>
   );
 }
+
+/** 表の行内などに置く小さなボタン型のサーバーアクション（結果を横に表示） */
+export function InlineAction({ action, label, pendingLabel = "送信中…" }: { action: (state: State, fd: FormData) => Promise<State>; label: string; pendingLabel?: string }) {
+  const [state, formAction, pending] = useActionState(action, {});
+  return (
+    <form action={formAction} className="inline-flex flex-wrap items-center gap-1.5">
+      <button type="submit" disabled={pending} className="rounded-md px-2 py-0.5 text-xs font-semibold text-brand-700 ring-1 ring-brand-200 hover:bg-brand-50 disabled:opacity-60">
+        {pending ? pendingLabel : label}
+      </button>
+      {state.message && !state.error && <span className="text-[11px] text-brand-700">{state.message}</span>}
+      {state.error && <span className="text-[11px] text-alert-600">{state.error}</span>}
+    </form>
+  );
+}

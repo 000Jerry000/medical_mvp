@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { requireRole } from "@/lib/auth";
 import { loadIndividualResult } from "@/lib/data";
 import { Badge, Card, PageHeader, buttonClass, fmtDateTime } from "@/components/ui";
-import { PrintButton } from "@/components/print-button";
+import { PdfButton } from "@/components/pdf-button";
 import { ResultReport } from "@/components/result-report";
 import { ActionForm, inputClass } from "@/components/action-form";
 import { FOLLOW_UP_LABEL, FOLLOW_UP_STATUS, type FollowUpStatus } from "@/lib/constants";
@@ -22,7 +22,7 @@ export default async function ResponseDetail({ params }: PageProps<"/implementer
         back={{ href: `/implementer/companies/${r.companyId}`, label: `${r.company.name} 受検結果一覧` }}
         title={`${r.employee.user.name}（${r.employee.employeeNo}）`}
         description={`${r.company.name}　${r.employee.department?.name ?? ""}　受検日 ${fmtDateTime(r.submittedAt)}`}
-        actions={<PrintButton />}
+        actions={<PdfButton path={`/implementer/responses/${id}`} />}
       />
       <div className="grid gap-6 lg:grid-cols-[1fr_340px]">
         <ResultReport

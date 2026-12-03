@@ -2,50 +2,86 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import bcrypt from "bcryptjs";
-import { randomBytes } from "node:crypto";
-import { z } from "zod";
+import { z, ZodError } from "zod";
 import { prisma } from "@/lib/db";
 import { audit, requireRole } from "@/lib/auth";
+import { CONTRACT_STATUSES, PLAN_CODES } from "@/lib/constants";
+import { isAnswerable } from "@/lib/campaign";
+import {
+  correctEmployeeEmail,
+  createCampaign as createCampaignSvc,
+  importEmployees as importEmployeesSvc,
+  parseEmployeeCsv,
+  provisionCompany,
+  setCampaignStatus as setCampaignStatusSvc,
+  updateContract as updateContractSvc,
+} from "@/server/companies";
+import { reissueLink, sendExamMails, summaryMessage } from "@/server/links";
+import { sendPasswordLink } from "@/server/accounts";
+import { issueApiKey as issueApiKeySvc } from "@/server/api";
+import { ServiceError } from "@/server/errors";
 
 export type FormState = { ok?: boolean; error?: string; message?: string; detail?: string[] };
 
-function tempPassword() {
-  // 紛らわしい文字（0/O, 1/l/I）を除いた 12 文字
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
-  const bytes = randomBytes(12);
-  return Array.from(bytes, (b) => chars[b % chars.length]).join("");
+const asAdmin = (id: string) => ({ actorId: id, via: "ADMIN" as const });
+const showSetupUrl = () => process.env.MAIL_DRIVER !== "ses";
+
+function toState(e: unknown): FormState {
+  if (e instanceof ServiceError) return { error: e.message };
+  if (e instanceof ZodError) return { error: e.issues[0]?.message ?? "入力内容が正しくありません" };
+  throw e;
 }
+
+const optInt = (v: FormDataEntryValue | null) => (v === null || String(v).trim() === "" ? null : Number(v));
 
 // ---------------- 契約企業 ----------------
 
-const companySchema = z.object({
-  name: z.string().trim().min(1, "企業名を入力してください").max(100),
-  code: z
-    .string()
-    .trim()
-    .regex(/^[a-z0-9-]{3,30}$/, "企業コードは半角英小文字・数字・ハイフン 3〜30 文字"),
-  partnerId: z.string().optional(),
-  address: z.string().trim().max(200).optional(),
-  contactName: z.string().trim().max(100).optional(),
-});
-
 export async function createCompany(_: FormState, fd: FormData): Promise<FormState> {
   const admin = await requireRole("SYSTEM_ADMIN");
-  const parsed = companySchema.safeParse(Object.fromEntries(fd));
-  if (!parsed.success) return { error: parsed.error.issues[0].message };
-  const { partnerId, ...rest } = parsed.data;
-  if (await prisma.company.findUnique({ where: { code: rest.code } })) return { error: "この企業コードは既に使われています" };
-  const c = await prisma.company.create({ data: { ...rest, partnerId: partnerId || null } });
-  await audit(admin.id, "COMPANY_CREATED", { companyId: c.id, targetType: "Company", targetId: c.id, detail: c.name });
-  redirect(`/admin/companies/${c.id}`);
+  let companyId: string;
+  try {
+    const contactEmail = String(fd.get("contactEmail") ?? "").trim();
+    const out = await provisionCompany(
+      {
+        name: String(fd.get("name") ?? ""),
+        code: String(fd.get("code") ?? "").trim() || undefined,
+        partnerId: String(fd.get("partnerId") ?? "") || null,
+        address: String(fd.get("address") ?? "") || null,
+        plan: String(fd.get("plan") ?? "STANDARD"),
+        seatLimit: optInt(fd.get("seatLimit")),
+        contractStatus: z.enum(CONTRACT_STATUSES).catch("ACTIVE").parse(fd.get("contractStatus")),
+        billing: { method: "INVOICE" },
+        contact: contactEmail ? { name: String(fd.get("contactName") ?? "").trim() || "ご担当者", email: contactEmail } : null,
+      },
+      asAdmin(admin.id),
+    );
+    companyId = out.company.id;
+  } catch (e) {
+    return toState(e);
+  }
+  redirect(`/admin/companies/${companyId}`);
 }
 
-export async function setCompanyState(companyId: string, state: "ACTIVE" | "SUSPENDED") {
+export async function updateContract(companyId: string, _: FormState, fd: FormData): Promise<FormState> {
   const admin = await requireRole("SYSTEM_ADMIN");
-  await prisma.company.update({ where: { id: companyId }, data: { contractState: state } });
-  await audit(admin.id, state === "ACTIVE" ? "COMPANY_ACTIVATED" : "COMPANY_SUSPENDED", { companyId });
-  revalidatePath(`/admin/companies/${companyId}`);
+  try {
+    const endsAt = String(fd.get("contractEndsAt") ?? "");
+    const out = await updateContractSvc(
+      companyId,
+      {
+        contractStatus: z.enum(CONTRACT_STATUSES).parse(fd.get("contractStatus")),
+        plan: z.enum(PLAN_CODES as [string, ...string[]]).parse(fd.get("plan")),
+        seatLimit: optInt(fd.get("seatLimit")),
+        contractEndsAt: endsAt ? new Date(`${endsAt}T23:59:59+09:00`) : null,
+        billingMethod: z.enum(["INVOICE", "STRIPE"]).parse(fd.get("billingMethod")),
+      },
+      asAdmin(admin.id),
+    );
+    revalidatePath(`/admin/companies/${companyId}`);
+    return { ok: true, message: "契約内容を更新しました", detail: out.warnings };
+  } catch (e) {
+    return toState(e);
+  }
 }
 
 // ---------------- 部署 ----------------
@@ -61,34 +97,42 @@ export async function addDepartment(companyId: string, _: FormState, fd: FormDat
 
 // ---------------- 実施回 ----------------
 
-const campaignSchema = z.object({
-  name: z.string().trim().min(1, "名称を入力してください").max(100),
-  questionnaire: z.enum(["BJSQ57", "BJSQ80"]),
-  highStressMethod: z.enum(["SUM", "CONVERTED"]),
-  startsAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "開始日を入力してください"),
-  endsAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "終了日を入力してください"),
-});
-
 export async function createCampaign(companyId: string, _: FormState, fd: FormData): Promise<FormState> {
   const admin = await requireRole("SYSTEM_ADMIN");
-  const parsed = campaignSchema.safeParse(Object.fromEntries(fd));
-  if (!parsed.success) return { error: parsed.error.issues[0].message };
-  const d = parsed.data;
-  const startsAt = new Date(`${d.startsAt}T00:00:00+09:00`);
-  const endsAt = new Date(`${d.endsAt}T23:59:59+09:00`);
-  if (endsAt <= startsAt) return { error: "終了日は開始日より後にしてください" };
-  const c = await prisma.campaign.create({
-    data: { companyId, name: d.name, questionnaire: d.questionnaire, highStressMethod: d.highStressMethod, startsAt, endsAt, status: "OPEN" },
-  });
-  await audit(admin.id, "CAMPAIGN_CREATED", { companyId, targetType: "Campaign", targetId: c.id, detail: c.name });
-  revalidatePath(`/admin/companies/${companyId}`);
-  return { ok: true, message: `実施回「${c.name}」を作成しました` };
+  try {
+    const date = (k: string, time: string) => {
+      const v = String(fd.get(k) ?? "");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new ServiceError("INVALID_DATE", "日付を入力してください");
+      return new Date(`${v}T${time}+09:00`);
+    };
+    const campaign = await createCampaignSvc(
+      companyId,
+      {
+        name: String(fd.get("name") ?? ""),
+        questionnaire: z.enum(["BJSQ57", "BJSQ80"]).parse(fd.get("questionnaire")),
+        highStressMethod: z.enum(["SUM", "CONVERTED"]).parse(fd.get("highStressMethod")),
+        startsAt: date("startsAt", "00:00:00"),
+        endsAt: date("endsAt", "23:59:59"),
+        resultGraceDays: optInt(fd.get("resultGraceDays")) ?? 0,
+        autoInvite: fd.get("autoInvite") === "on",
+      },
+      asAdmin(admin.id),
+    );
+    let mailMsg = "";
+    if (fd.get("sendNow") === "on" && isAnswerable(campaign)) {
+      const s = await sendExamMails({ campaignId: campaign.id, kind: "INVITATION", actorId: admin.id });
+      mailMsg = s.error ? `（案内メール: ${s.error}）` : `。案内メールを${summaryMessage(s)}`;
+    }
+    revalidatePath(`/admin/companies/${companyId}`);
+    return { ok: true, message: `実施回「${campaign.name}」を作成しました${mailMsg}` };
+  } catch (e) {
+    return toState(e);
+  }
 }
 
 export async function setCampaignStatus(companyId: string, campaignId: string, status: "OPEN" | "CLOSED") {
   const admin = await requireRole("SYSTEM_ADMIN");
-  await prisma.campaign.update({ where: { id: campaignId, companyId }, data: { status } });
-  await audit(admin.id, status === "OPEN" ? "CAMPAIGN_OPENED" : "CAMPAIGN_CLOSED", { companyId, targetType: "Campaign", targetId: campaignId });
+  await setCampaignStatusSvc(companyId, campaignId, status, asAdmin(admin.id));
   revalidatePath(`/admin/companies/${companyId}`);
 }
 
@@ -116,72 +160,55 @@ export async function unassignUser(companyId: string, userId: string) {
   revalidatePath(`/admin/companies/${companyId}`);
 }
 
-// ---------------- 従業員の一括登録（CSV） ----------------
+// ---------------- 受検者 ----------------
 
-/**
- * 1行 = 社員番号,氏名,メールアドレス,性別(男/女),部署名,生年(任意)
- * 登録した従業員には初期パスワード付きの案内メールを送信する（デモでは送信ログに記録）。
- */
+/** CSV（社員番号,氏名,メールアドレス,性別,部署名,生年）で一括登録。受検者にパスワードは発行しない。 */
 export async function importEmployees(companyId: string, _: FormState, fd: FormData): Promise<FormState> {
   const admin = await requireRole("SYSTEM_ADMIN");
-  const company = await prisma.company.findUnique({ where: { id: companyId } });
-  if (!company) return { error: "企業が見つかりません" };
-  const text = String(fd.get("csv") ?? "").replace(/^﻿/, "");
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length === 0) return { error: "CSV を入力してください" };
-  if (lines.length > 1000) return { error: "一度に登録できるのは 1,000 行までです" };
-
-  const errors: string[] = [];
-  let created = 0;
-  for (const [i, line] of lines.entries()) {
-    const cols = line.split(",").map((c) => c.trim());
-    if (i === 0 && cols[0] === "社員番号") continue; // ヘッダー行
-    const [employeeNo, name, emailRaw, sexRaw, deptName, birthYearRaw] = cols;
-    const email = (emailRaw ?? "").toLowerCase();
-    const sex = sexRaw === "男" || sexRaw === "男性" || sexRaw === "M" ? "MALE" : sexRaw === "女" || sexRaw === "女性" || sexRaw === "F" ? "FEMALE" : null;
-    if (!employeeNo || !name || !z.email().safeParse(email).success || !sex) {
-      errors.push(`${i + 1}行目: 形式が正しくありません（${line}）`);
-      continue;
-    }
-    if (await prisma.user.findUnique({ where: { email } })) {
-      errors.push(`${i + 1}行目: ${email} は既に登録されています`);
-      continue;
-    }
-    const dept = deptName
-      ? await prisma.department.upsert({ where: { companyId_name: { companyId, name: deptName } }, update: {}, create: { companyId, name: deptName } })
-      : null;
-    const pw = tempPassword();
-    await prisma.user.create({
-      data: {
-        email,
-        name,
-        role: "EMPLOYEE",
-        passwordHash: await bcrypt.hash(pw, 12),
-        mustChangePw: true,
-        employee: {
-          create: { companyId, departmentId: dept?.id, employeeNo, sex, birthYear: birthYearRaw ? Number(birthYearRaw) || null : null },
-        },
-      },
-    });
-    await prisma.mailLog.create({
-      data: {
-        companyId,
-        toEmail: email,
-        toName: name,
-        kind: "INVITATION",
-        sentById: admin.id,
-        subject: `【${company.name}】ストレスチェック受検アカウントのご案内`,
-        body: `${name} 様\n\nストレスチェック受検用アカウントを発行しました。\nログインID: ${email}\n初期パスワード: ${pw}\n\n初回ログイン後にパスワードを変更してください。`,
-      },
-    });
-    created++;
+  const { rows, errors } = parseEmployeeCsv(String(fd.get("csv") ?? ""));
+  if (rows.length === 0 && errors.length === 0) return { error: "CSV を入力してください" };
+  try {
+    const out = await importEmployeesSvc(companyId, rows, asAdmin(admin.id));
+    revalidatePath(`/admin/companies/${companyId}`);
+    const mail = out.mail ? `実施中の実施回の案内メールを${summaryMessage(out.mail)}` : "案内メールは実施回の開始時（または「受検案内メール」の送信時）に届きます。";
+    return {
+      ok: out.created > 0,
+      message: `${out.created} 名を登録しました。${mail}`,
+      detail: [...errors, ...out.errors],
+      error: out.created === 0 ? "登録できた行がありません" : undefined,
+    };
+  } catch (e) {
+    return toState(e);
   }
-  await audit(admin.id, "EMPLOYEES_IMPORTED", { companyId, detail: `${created}名登録 / エラー${errors.length}件` });
-  revalidatePath(`/admin/companies/${companyId}`);
-  return { ok: created > 0, message: `${created} 名を登録し、案内メールを送信しました。`, detail: errors, error: created === 0 ? "登録できた行がありません" : undefined };
 }
 
-// ---------------- 管理者アカウント発行 ----------------
+export async function adminCorrectEmail(companyId: string, employeeId: string, _: FormState, fd: FormData): Promise<FormState> {
+  const admin = await requireRole("SYSTEM_ADMIN");
+  const employee = await prisma.employee.findFirst({ where: { id: employeeId, companyId } });
+  if (!employee) return { error: "受検者が見つかりません" };
+  try {
+    const out = await correctEmployeeEmail(employeeId, String(fd.get("email") ?? ""), asAdmin(admin.id));
+    revalidatePath(`/admin/companies/${companyId}`);
+    return { ok: true, message: out.mail ? `修正し、${summaryMessage(out.mail)}` : "修正しました（旧アドレス宛ての URL は無効化済み）" };
+  } catch (e) {
+    return toState(e);
+  }
+}
+
+/** URL の再発行: 旧 URL を即時無効化し、新しい URL を本人の登録アドレスへ送る（漏えいが疑われる場合） */
+export async function reissueEmployeeLink(companyId: string, employeeId: string): Promise<FormState> {
+  const admin = await requireRole("SYSTEM_ADMIN");
+  const campaign = await prisma.campaign.findFirst({ where: { companyId }, orderBy: { startsAt: "desc" } });
+  const employee = await prisma.employee.findFirst({ where: { id: employeeId, companyId } });
+  if (!campaign || !employee) return { error: "実施回または受検者が見つかりません" };
+  await reissueLink(employeeId, campaign.id, companyId);
+  await audit(admin.id, "LINK_REISSUED", { companyId, targetType: "Employee", targetId: employeeId });
+  const s = await sendExamMails({ campaignId: campaign.id, kind: "RESEND", employeeIds: [employeeId], actorId: admin.id });
+  revalidatePath(`/admin/companies/${companyId}`);
+  return s.error ? { ok: true, message: `旧URLを無効化しました（${s.error}のためメールは未送信）` } : { ok: true, message: "旧URLを無効化し、新しいURLを送信しました" };
+}
+
+// ---------------- 管理者アカウント ----------------
 
 const accountSchema = z.object({
   role: z.enum(["IMPLEMENTER", "STAFF", "SYSTEM_ADMIN"]),
@@ -191,6 +218,7 @@ const accountSchema = z.object({
   organization: z.string().trim().max(100).optional(),
 });
 
+/** アカウント発行: パスワードは発行者も知らない。本人がメールの設定用 URL（72時間・1回限り）で設定する。 */
 export async function createAccount(_: FormState, fd: FormData): Promise<FormState> {
   const admin = await requireRole("SYSTEM_ADMIN");
   const parsed = accountSchema.safeParse(Object.fromEntries(fd));
@@ -199,7 +227,6 @@ export async function createAccount(_: FormState, fd: FormData): Promise<FormSta
   if (d.role === "IMPLEMENTER" && !d.qualification) return { error: "実施者は資格（医師・保健師等）の選択が必須です" };
   const email = d.email.toLowerCase();
   if (await prisma.user.findUnique({ where: { email } })) return { error: "このメールアドレスは既に登録されています" };
-  const pw = tempPassword();
   const u = await prisma.user.create({
     data: {
       email,
@@ -207,13 +234,25 @@ export async function createAccount(_: FormState, fd: FormData): Promise<FormSta
       role: d.role,
       qualification: d.role === "IMPLEMENTER" ? d.qualification : null,
       organization: d.organization || null,
-      passwordHash: await bcrypt.hash(pw, 12),
-      mustChangePw: true,
     },
   });
   await audit(admin.id, "ACCOUNT_CREATED", { targetType: "User", targetId: u.id, detail: `${d.role} ${email}` });
+  const link = await sendPasswordLink(u.id, "SETUP", { actorId: admin.id });
   revalidatePath("/admin/accounts");
-  return { ok: true, message: `${d.name}（${email}）のアカウントを発行しました。初期パスワード: ${pw}（この画面でのみ表示されます）` };
+  return {
+    ok: true,
+    message: `${d.name}（${email}）のアカウントを発行し、パスワード設定メールを送信しました。`,
+    detail: showSetupUrl() ? [`メール実送信なしの環境のため設定用URLを表示します: ${link.url}`] : undefined,
+  };
+}
+
+export async function resendAccountSetup(userId: string): Promise<FormState> {
+  const admin = await requireRole("SYSTEM_ADMIN");
+  const u = await prisma.user.findUnique({ where: { id: userId } });
+  if (!u || u.role === "EMPLOYEE") return { error: "対象外のアカウントです" };
+  const link = await sendPasswordLink(u.id, u.passwordHash ? "RESET" : "SETUP", { actorId: admin.id });
+  await audit(admin.id, "ACCOUNT_SETUP_RESENT", { targetType: "User", targetId: u.id });
+  return { ok: true, message: showSetupUrl() ? `送信しました（URL: ${link.url}）` : "送信しました" };
 }
 
 export async function setAccountActive(userId: string, active: boolean) {
@@ -222,4 +261,22 @@ export async function setAccountActive(userId: string, active: boolean) {
   await prisma.user.update({ where: { id: userId }, data: { isActive: active } });
   await audit(admin.id, active ? "ACCOUNT_ENABLED" : "ACCOUNT_DISABLED", { targetType: "User", targetId: userId });
   revalidatePath("/admin/accounts");
+}
+
+// ---------------- 外部連携（API キー） ----------------
+
+export async function issueApiKey(_: FormState, fd: FormData): Promise<FormState> {
+  const admin = await requireRole("SYSTEM_ADMIN");
+  const name = String(fd.get("name") ?? "").trim().slice(0, 60);
+  if (!name) return { error: "用途（名前）を入力してください" };
+  const key = await issueApiKeySvc(name, admin.id);
+  revalidatePath("/admin/integrations");
+  return { ok: true, message: "API キーを発行しました。この画面を閉じると二度と表示されません。", detail: [key.plain] };
+}
+
+export async function revokeApiKey(id: string) {
+  const admin = await requireRole("SYSTEM_ADMIN");
+  await prisma.apiKey.update({ where: { id }, data: { revokedAt: new Date() } });
+  await audit(admin.id, "API_KEY_REVOKED", { targetType: "ApiKey", targetId: id });
+  revalidatePath("/admin/integrations");
 }

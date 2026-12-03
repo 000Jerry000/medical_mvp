@@ -26,22 +26,32 @@ model Partner {
 
 /// 契約企業（事業場）= テナント
 model Company {
-  id            String   @id @default(cuid())
-  code          String   @unique
-  name          String
-  partnerId     String?
-  partner       Partner? @relation(fields: [partnerId], references: [id])
-  address       String?
-  contactName   String?
-  contractPlan  String   @default("STANDARD")
-  contractState String   @default("ACTIVE") // ACTIVE | SUSPENDED
-  createdAt     DateTime @default(now())
+  id          String   @id @default(cuid())
+  code        String   @unique
+  name        String
+  partnerId   String?
+  partner     Partner? @relation(fields: [partnerId], references: [id])
+  address     String?
+  contactName String?
+  createdAt   DateTime @default(now())
+
+  // ---- 契約・課金（将来の Stripe 等 Webhook 連携による自動発行を想定） ----
+  contractPlan          String    @default("STANDARD") // src/lib/constants.ts の PLANS
+  contractStatus        String    @default("ACTIVE") // TRIAL | ACTIVE | PAST_DUE | SUSPENDED | CANCELED
+  seatLimit             Int? // 契約人数枠（登録できる受検者数の上限）。null = 上限なし
+  contractStartsAt      DateTime?
+  contractEndsAt        DateTime?
+  billingMethod         String    @default("INVOICE") // INVOICE（請求書払い）| STRIPE
+  billingCustomerId     String?   @unique // 決済サービス側の顧客 ID（例: Stripe cus_xxx）
+  billingSubscriptionId String?   @unique // 決済サービス側の契約 ID（例: Stripe sub_xxx）
+  provisionedBy         String    @default("ADMIN") // ADMIN（管理画面）| API | WEBHOOK
 
   departments Department[]
   employees   Employee[]
   campaigns   Campaign[]
   assignments CompanyAssignment[]
   responses   Response[]
+  examLinks   ExamLink[]
 }
 
 model Department {
@@ -54,11 +64,12 @@ model Department {
   @@unique([companyId, name])
 }
 
-/// ログインアカウント。role によって画面・権限が決まる。
+/// アカウント。role によって画面・権限が決まる。
+/// 受検者（EMPLOYEE）はパスワードを持たず、個人専用 URL（ExamLink）でのみ利用する。
 model User {
   id            String    @id @default(cuid())
   email         String    @unique
-  passwordHash  String
+  passwordHash  String? // 受検者は null（パスワードログイン不可）
   name          String
   role          String // SYSTEM_ADMIN | IMPLEMENTER | STAFF | EMPLOYEE
   qualification String? // 実施者の資格: 医師 | 保健師 | 看護師 | 精神保健福祉士 | 公認心理師 | 歯科医師
@@ -68,10 +79,30 @@ model User {
   lastLoginAt   DateTime?
   createdAt     DateTime  @default(now())
 
+  // ---- メール到達性（バウンス・苦情の通知で更新。BOUNCED/COMPLAINED の宛先には送信しない） ----
+  emailStatus       String    @default("OK") // OK | BOUNCED | COMPLAINED
+  emailStatusDetail String?
+  emailStatusAt     DateTime?
+
   employee    Employee?
   assignments CompanyAssignment[]
   notes       FollowUpNote[]
   auditLogs   AuditLog[]
+  tokens      UserToken[]
+}
+
+/// 管理者アカウントの初期パスワード設定・パスワード再設定用トークン（平文は保存しない）
+model UserToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   String // SETUP | RESET
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
 }
 
 /// 実施者・実施事務従事者が担当する企業（テナントへのアクセス権）
@@ -100,6 +131,7 @@ model Employee {
   sex          String // MALE | FEMALE
   birthYear    Int?
   responses    Response[]
+  examLinks    ExamLink[]
 
   @@unique([companyId, employeeNo])
 }
@@ -115,9 +147,37 @@ model Campaign {
   startsAt         DateTime
   endsAt           DateTime
   status           String     @default("OPEN") // DRAFT | OPEN | CLOSED
+  /// 実施期間終了後も個人専用 URL で結果を閲覧できる日数（0 = 終了と同時に URL 無効）
+  resultGraceDays  Int        @default(0)
+  /// 開始日になったら案内メールを自動送信する（定期ジョブ /api/v1/jobs/dispatch が処理）
+  autoInvite       Boolean    @default(true)
+  invitationSentAt DateTime?
   createdAt        DateTime   @default(now())
   responses        Response[]
   mails            MailLog[]
+  examLinks        ExamLink[]
+}
+
+/// 受検者の個人専用 URL（マジックリンク）。従業員 × 実施回 ごとに 1 つ有効なものを持つ。
+/// - tokenHash: URL のトークンの SHA-256（照合用）
+/// - tokenEnc : 同じ URL を再送するための暗号化トークン（AES-256-GCM）。画面には表示しない。
+/// 有効期限は実施回の終了日時 + resultGraceDays から毎回動的に判定する（期間変更に追従）。
+model ExamLink {
+  id         String    @id @default(cuid())
+  tokenHash  String    @unique
+  tokenEnc   String
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  campaignId String
+  campaign   Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  companyId  String
+  company    Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdAt  DateTime  @default(now())
+  revokedAt  DateTime?
+  lastUsedAt DateTime?
+  useCount   Int       @default(0)
+
+  @@index([employeeId, campaignId])
 }
 
 /// 受検データ。回答・個人結果の詳細は AES-256-GCM で暗号化して保存する。
@@ -130,24 +190,24 @@ model Response {
   companyId  String // テナント分離のための冗長キー
   company    Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
-  status       String    @default("NOT_STARTED") // NOT_STARTED | IN_PROGRESS | SUBMITTED
-  answersEnc   String? // 暗号化済み回答 JSON（途中保存を含む）
-  progress     Int       @default(0) // 回答済み項目数
-  startedAt    DateTime?
-  submittedAt  DateTime?
+  status      String    @default("NOT_STARTED") // NOT_STARTED | IN_PROGRESS | SUBMITTED
+  answersEnc  String? // 暗号化済み回答 JSON（途中保存を含む）
+  progress    Int       @default(0) // 回答済み項目数
+  startedAt   DateTime?
+  submittedAt DateTime?
 
   // ---- 判定結果（実施者のみ閲覧可。事業者へは本人同意がある場合のみ） ----
   resultEnc    String? // 暗号化済み 個人結果詳細 JSON
   isHighStress Boolean?
 
   // ---- 本人の同意・申出 ----
-  consentToShare      Boolean   @default(false)
-  consentAt           DateTime?
-  interviewRequested  Boolean   @default(false)
+  consentToShare       Boolean   @default(false)
+  consentAt            DateTime?
+  interviewRequested   Boolean   @default(false)
   interviewRequestedAt DateTime?
 
   // ---- 実施者による面接指導勧奨ステータス ----
-  followUpStatus String  @default("NONE") // NONE | TO_RECOMMEND | RECOMMENDED | APPLIED | SCHEDULED | COMPLETED | DECLINED
+  followUpStatus String         @default("NONE") // NONE | TO_RECOMMEND | RECOMMENDED | APPLIED | SCHEDULED | COMPLETED | DECLINED
   notes          FollowUpNote[]
 
   @@unique([campaignId, employeeId])
@@ -165,19 +225,58 @@ model FollowUpNote {
   createdAt  DateTime @default(now())
 }
 
-/// 送信メールのログ（デモでは実送信せずここに記録する）
+/// 送信メールと配信状況。本文の個人専用 URL・設定用 URL は伏せ字で保存する（管理者でも URL を取得できない）。
 model MailLog {
-  id         String    @id @default(cuid())
-  companyId  String
-  campaignId String?
-  campaign   Campaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  toEmail    String
-  toName     String
-  subject    String
-  body       String
-  kind       String // REMINDER | INVITATION | INTERVIEW_GUIDE
-  sentById   String?
-  createdAt  DateTime  @default(now())
+  id                String    @id @default(cuid())
+  companyId         String?
+  campaignId        String?
+  campaign          Campaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  employeeId        String?
+  userId            String?
+  toEmail           String
+  toName            String
+  subject           String
+  body              String
+  kind              String // INVITATION | REMINDER | RESEND | INTERVIEW_GUIDE | ACCOUNT_SETUP | PASSWORD_RESET
+  sentById          String? // 送信操作をしたユーザー（自動送信・本人による再送信は null）
+  trigger           String    @default("MANUAL") // MANUAL | SELF_SERVICE | AUTO | API
+  // ---- 配信状況 ----
+  status            String    @default("QUEUED") // QUEUED | SENT | DELIVERED | BOUNCED | COMPLAINED | FAILED | SUPPRESSED
+  provider          String? // log | ses
+  providerMessageId String?   @unique
+  statusDetail      String?
+  statusAt          DateTime?
+  createdAt         DateTime  @default(now())
+
+  @@index([companyId, createdAt])
+  @@index([employeeId])
+}
+
+/// 外部システム連携用 API キー（平文は発行時に 1 回だけ表示。DB にはハッシュのみ）
+model ApiKey {
+  id          String    @id @default(cuid())
+  name        String
+  prefix      String // 表示用の先頭文字列
+  keyHash     String    @unique
+  createdById String?
+  createdAt   DateTime  @default(now())
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+}
+
+/// 外部イベント（決済 Webhook・API の冪等キー）の受信記録。同じイベントを二重に処理しないために使う。
+model ExternalEvent {
+  id          String    @id @default(cuid())
+  source      String // stripe | api | ses
+  eventId     String
+  type        String
+  status      String    @default("RECEIVED") // RECEIVED | PROCESSED | IGNORED | FAILED
+  result      String? // 処理結果（JSON）
+  error       String?
+  createdAt   DateTime  @default(now())
+  processedAt DateTime?
+
+  @@unique([source, eventId])
 }
 
 /// 監査ログ（個人結果へのアクセス・権限操作を記録）
