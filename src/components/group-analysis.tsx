@@ -4,7 +4,7 @@ import type { ChartKind } from "@/lib/stresscheck/group";
 import { tScoreBand } from "@/lib/stresscheck/scoring80";
 import { MIN_GROUP_SIZE, QUESTIONNAIRE_LABEL } from "@/lib/constants";
 import { JudgmentCharts } from "./judgment-chart";
-import { PrintButton } from "./print-button";
+import { PdfButton } from "./pdf-button";
 import { Badge, Card, Notice, Stat, Table, buttonClass, cx, pct } from "./ui";
 
 const KIND_LABEL: Record<ChartKind, string> = { MIXED: "男女計", MALE: "男性", FEMALE: "女性" };
@@ -57,7 +57,7 @@ export function GroupAnalysisView({
           <a href={csvHref} className={buttonClass()}>
             CSV出力
           </a>
-          <PrintButton />
+          <PdfButton path={basePath} query={new URLSearchParams({ ...(dept ? { dept } : {}), ...(kind !== "MIXED" ? { kind } : {}) }).toString()} />
         </div>
       </div>
 

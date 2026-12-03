@@ -6,7 +6,7 @@
  * 回答は「個人の潜在ストレス水準 + 部署ごとの職場環境の傾向 + 項目ごとのゆらぎ」から生成し、
  * 部署間で集団分析（判定図）の差が見えるようにしている。
  */
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { encryptJson } from "../src/lib/crypto";
 import { allItemIds, type Answers } from "../src/lib/stresscheck/questionnaires";
@@ -85,15 +85,20 @@ type CompanyDef = {
   address: string;
   contactName: string;
   depts: DeptDef[];
+  plan: "LIGHT" | "STANDARD" | "PREMIUM";
+  seatLimit: number;
   campaign: { name: string; questionnaire: "BJSQ57" | "BJSQ80"; method: HighStressMethod; startOffset: number; endOffset: number; status: "OPEN" | "CLOSED"; completion: number };
 };
 
 const DAY = 86400000;
+const BOUNCE_DETAIL = "Permanent / General / 550 5.1.1 Recipient address rejected: User unknown";
 const NOW = Date.now();
 
 const COMPANIES: CompanyDef[] = [
   {
     code: "sakura-tech",
+    plan: "STANDARD",
+    seatLimit: 50,
     short: "sakura",
     name: "株式会社さくらテック",
     partner: "miraisr",
@@ -108,6 +113,8 @@ const COMPANIES: CompanyDef[] = [
   },
   {
     code: "midori-foods",
+    plan: "STANDARD",
+    seatLimit: 50,
     short: "midori",
     name: "有限会社みどり食品",
     partner: "miraisr",
@@ -122,6 +129,8 @@ const COMPANIES: CompanyDef[] = [
   },
   {
     code: "aoba-care",
+    plan: "STANDARD",
+    seatLimit: 30,
     short: "aoba",
     name: "青葉介護サービス株式会社",
     partner: "tokyohc",
@@ -135,6 +144,8 @@ const COMPANIES: CompanyDef[] = [
   },
   {
     code: "hikari-design",
+    plan: "LIGHT",
+    seatLimit: 20,
     short: "hikari",
     name: "合同会社ひかり設計",
     partner: null,
@@ -157,6 +168,10 @@ async function main() {
   console.log("既存データを削除しています…");
   await prisma.auditLog.deleteMany();
   await prisma.mailLog.deleteMany();
+  await prisma.examLink.deleteMany();
+  await prisma.userToken.deleteMany();
+  await prisma.apiKey.deleteMany();
+  await prisma.externalEvent.deleteMany();
   await prisma.followUpNote.deleteMany();
   await prisma.response.deleteMany();
   await prisma.campaign.deleteMany();
@@ -207,6 +222,7 @@ async function main() {
 
   let totalHigh = 0;
   let totalSubmitted = 0;
+  const mailRows: Prisma.MailLogCreateManyInput[] = [];
 
   for (const cdef of COMPANIES) {
     const company = await prisma.company.create({
@@ -216,6 +232,11 @@ async function main() {
         partnerId: cdef.partner ? partners[cdef.partner as keyof typeof partners].id : null,
         address: cdef.address,
         contactName: cdef.contactName,
+        contractPlan: cdef.plan,
+        seatLimit: cdef.seatLimit,
+        contractStatus: "ACTIVE",
+        contractStartsAt: new Date(NOW - 120 * DAY),
+        billingMethod: "INVOICE",
         createdAt: new Date(NOW - 120 * DAY),
       },
     });
@@ -232,6 +253,9 @@ async function main() {
         startsAt: new Date(NOW + camp.startOffset * DAY),
         endsAt: new Date(NOW + camp.endOffset * DAY),
         status: camp.status,
+        resultGraceDays: 0,
+        autoInvite: true,
+        invitationSentAt: new Date(NOW + camp.startOffset * DAY + 9 * 3600_000),
       },
     });
     const implementerId = assignments[cdef.code].find((a) => a.role === "IMPLEMENTER")!.userId;
@@ -245,9 +269,17 @@ async function main() {
         empNo++;
         const sex: Sex = rand() < (cdef.code === "aoba-care" ? 0.7 : 0.4) ? "FEMALE" : "MALE";
         const name = `${pick(SURNAMES)} ${pick(sex === "MALE" ? MALE_NAMES : FEMALE_NAMES)}`;
-        const email = `emp.${cdef.short}.${String(empNo).padStart(3, "0")}@demo.jp`;
+        // さくらテックの 4・5 番は登録アドレスの誤りで案内メールが不達になった例（.invalid は不達をシミュレート）
+        const bounced = cdef.short === "sakura" && (empNo === 4 || empNo === 5);
+        const email = `emp.${cdef.short}.${String(empNo).padStart(3, "0")}@${bounced ? "demo-typo.invalid" : "demo.jp"}`;
+        // 受検者はパスワードを持たない（個人専用 URL でのみ利用）
         const user = await prisma.user.create({
-          data: { email, name, role: "EMPLOYEE", passwordHash: pw },
+          data: {
+            email,
+            name,
+            role: "EMPLOYEE",
+            ...(bounced ? { emailStatus: "BOUNCED", emailStatusDetail: BOUNCE_DETAIL, emailStatusAt: new Date(NOW + camp.startOffset * DAY + 9.1 * 3600_000) } : {}),
+          },
         });
         const employee = await prisma.employee.create({
           data: {
@@ -261,7 +293,27 @@ async function main() {
         });
 
         // デモ用に状態を固定する従業員（ログイン画面から選べるアカウント）
-        const fixed = cdef.short === "sakura" ? ({ 1: "NOT_STARTED", 2: "IN_PROGRESS", 3: "HIGH" } as Record<number, string>)[empNo] : undefined;
+        const fixed = cdef.short === "sakura" ? ({ 1: "NOT_STARTED", 2: "IN_PROGRESS", 3: "HIGH", 4: "NOT_STARTED", 5: "NOT_STARTED" } as Record<number, string>)[empNo] : undefined;
+
+        // 受検案内メール（実施回の開始日に一斉送信した想定）
+        mailRows.push({
+          companyId: company.id,
+          campaignId: campaign.id,
+          employeeId: employee.id,
+          userId: user.id,
+          toEmail: email,
+          toName: name,
+          kind: "INVITATION",
+          trigger: "AUTO",
+          subject: `【${cdef.name}】ストレスチェック受検のご案内`,
+          body: `${name} 様\n\n${cdef.name}では、労働安全衛生法に基づくストレスチェック「${camp.name}」を実施します。\n下記のあなた専用URLから受検してください。ID・パスワードは不要です。\n\n■ あなた専用のURL（他の人に転送しないでください）\nhttps://stresscheck.example.jp/t/（個人専用URL — 記録時は伏せ字）`,
+          status: bounced ? "BOUNCED" : "DELIVERED",
+          statusDetail: bounced ? BOUNCE_DETAIL : null,
+          provider: "log",
+          providerMessageId: `seed-${employee.id}`,
+          statusAt: new Date(NOW + camp.startOffset * DAY + 9.1 * 3600_000),
+          createdAt: new Date(NOW + camp.startOffset * DAY + 9 * 3600_000),
+        });
 
         let status: "NOT_STARTED" | "IN_PROGRESS" | "SUBMITTED";
         if (fixed === "NOT_STARTED") status = "NOT_STARTED";
@@ -366,26 +418,42 @@ async function main() {
     console.log(`  ${cdef.name}: 従業員 ${empNo}名 / 受検済 ${submittedInCompany}名 / 高ストレス ${highInCompany}名`);
 
     if (cdef.short === "sakura") {
-      await prisma.mailLog.create({
-        data: {
+      // 3 日前に未受検者へリマインドを送った想定
+      const pending = await prisma.employee.findMany({
+        where: { companyId: company.id, NOT: { responses: { some: { campaignId: campaign.id, status: "SUBMITTED" } } } },
+        include: { user: true },
+      });
+      for (const e of pending) {
+        const bounced = e.user.emailStatus !== "OK";
+        mailRows.push({
           companyId: company.id,
           campaignId: campaign.id,
-          toEmail: "emp.sakura.001@demo.jp",
-          toName: "未受検者 各位",
+          employeeId: e.id,
+          userId: e.userId,
+          toEmail: e.user.email,
+          toName: e.user.name,
           kind: "REMINDER",
+          trigger: "MANUAL",
           sentById: hrSakura.id,
-          subject: "【株式会社さくらテック】ストレスチェック受検のお願い（リマインド）",
-          body: "ストレスチェックの受検期限が近づいています。まだ受検されていない方はご回答をお願いします。",
+          subject: `【${cdef.name}】ストレスチェック受検のお願い`,
+          body: `${e.user.name} 様\n\nストレスチェック「${camp.name}」の受検期限が近づいています。\n\n■ あなた専用のURL（他の人に転送しないでください）\nhttps://stresscheck.example.jp/t/（個人専用URL — 記録時は伏せ字）`,
+          status: bounced ? "SUPPRESSED" : "DELIVERED",
+          statusDetail: bounced ? "過去の不達のため送信を停止しています。メールアドレスを修正してください。" : null,
+          provider: bounced ? null : "log",
+          providerMessageId: bounced ? null : `seed-r-${e.id}`,
+          statusAt: new Date(NOW - 3 * DAY),
           createdAt: new Date(NOW - 3 * DAY),
-        },
-      });
+        });
+      }
     }
   }
+
+  await prisma.mailLog.createMany({ data: mailRows });
 
   await prisma.auditLog.create({ data: { userId: admin.id, action: "LOGIN", createdAt: new Date(NOW - 2 * DAY) } });
 
   console.log(`完了: 受検済 ${totalSubmitted}名 / 高ストレス ${totalHigh}名（${((totalHigh / totalSubmitted) * 100).toFixed(1)}%）`);
-  console.log("デモアカウントのパスワードはすべて demo1234 です。");
+  console.log("管理者デモアカウントのパスワードはすべて demo1234 です（受検者はパスワードなし・個人専用 URL で利用）。");
 }
 
 main()

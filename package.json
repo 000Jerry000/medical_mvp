@@ -14,15 +14,19 @@
     "db:reset": "prisma db push --skip-generate && npm run db:seed",
     "setup": "prisma generate && npm run db:reset",
     "postinstall": "prisma generate",
-    "e2e": "node scripts/e2e/e2e.mjs",
-    "export:verification": "tsx scripts/export-verification.ts"
+    "e2e": "bash scripts/e2e/run.sh",
+    "export:verification": "tsx scripts/export-verification.ts",
+    "db:local": "node scripts/local-db.mjs",
+    "db:migrate": "prisma migrate deploy"
   },
   "dependencies": {
+    "@aws-sdk/client-sesv2": "^3.1184.0",
     "@prisma/client": "^6.19.3",
     "bcryptjs": "^3.0.3",
     "jose": "^6.2.18",
     "next": "16.4.6",
     "prisma": "^6.19.3",
+    "puppeteer-core": "^24.43.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "server-only": "^0.0.1",
@@ -33,9 +37,9 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "embedded-postgres": "^17.6.0-beta.15",
     "eslint": "^9",
     "eslint-config-next": "16.4.6",
-    "puppeteer-core": "^24.43.1",
     "tailwindcss": "4.3.3",
     "tsx": "^4.23.15",
     "typescript": "^5",
@@ -45,6 +49,7 @@
     "@prisma/client@6.19.3": true,
     "@prisma/engines@6.19.3": true,
     "esbuild@0.28.2": true,
-    "prisma@6.19.3": true
+    "prisma@6.19.3": true,
+    "@embedded-postgres/linux-x64@17.6.0-beta.15": true
   }
 }

@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import { requireRole } from "@/lib/auth";
 import { prisma } from "@/lib/db";
 import { Badge, Card, PageHeader, Table, fmtDateTime } from "@/components/ui";
-import { ActionForm, Field, inputClass } from "@/components/action-form";
+import { ActionForm, Field, InlineAction, inputClass } from "@/components/action-form";
 import { ROLE_LABEL, type Role } from "@/lib/constants";
-import { createAccount, setAccountActive } from "../actions";
+import { createAccount, resendAccountSetup, setAccountActive } from "../actions";
 
 export const metadata: Metadata = { title: "アカウント" };
 
@@ -18,7 +18,7 @@ export default async function AccountsPage() {
 
   return (
     <>
-      <PageHeader title="管理者アカウント" description="実施者・実施事務従事者・運営管理者のアカウント発行と停止。従業員アカウントは各企業画面の CSV 一括登録で発行します。" />
+      <PageHeader title="管理者アカウント" description="実施者・実施事務従事者・運営管理者のアカウント発行と停止。受検者（従業員）は各企業画面の CSV 一括登録で登録します（受検者にパスワードはありません）。" />
 
       <Card title="アカウントを発行" className="mb-6">
         <ActionForm action={createAccount} submitLabel="発行する" className="grid gap-3 sm:grid-cols-2" resetOnSuccess>
@@ -53,7 +53,8 @@ export default async function AccountsPage() {
           </div>
         </ActionForm>
         <p className="mt-3 text-xs text-gray-500">
-          ※ 人事権を持つ者は実施事務従事者になれません（指針）。発行時に所属・役職をご確認ください。初期パスワードは発行時のみ表示され、DB には bcrypt ハッシュのみ保存されます。
+          ※ 人事権を持つ者は実施事務従事者になれません（指針）。発行時に所属・役職をご確認ください。
+          パスワードは発行者にも分からない方式です。本人宛てに設定用URL（72時間・1回限り）をメールで送り、本人が設定します。DB には bcrypt ハッシュのみ保存されます。
         </p>
       </Card>
 
@@ -82,7 +83,14 @@ export default async function AccountsPage() {
                 </td>
                 <td className="text-xs">{u.organization ?? "—"}</td>
                 <td className="text-xs">{u.assignments.map((a) => a.company.name).join("、") || "—"}</td>
-                <td className="text-xs">{fmtDateTime(u.lastLoginAt)}</td>
+                <td className="text-xs">
+                  {u.passwordHash ? fmtDateTime(u.lastLoginAt) : <Badge tone="amber">パスワード未設定</Badge>}
+                  {u.id !== me.id && (
+                    <div className="mt-1">
+                      <InlineAction action={resendAccountSetup.bind(null, u.id)} label={u.passwordHash ? "再設定メール" : "設定メール再送"} />
+                    </div>
+                  )}
+                </td>
                 <td>
                   {u.id === me.id ? (
                     <Badge tone="brand">ログイン中</Badge>

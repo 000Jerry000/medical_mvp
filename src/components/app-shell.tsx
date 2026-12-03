@@ -16,6 +16,7 @@ const NAV: Record<CurrentUser["role"], { href: string; label: string }[]> = {
     { href: "/admin", label: "契約企業" },
     { href: "/admin/accounts", label: "アカウント" },
     { href: "/admin/mail", label: "送信メール" },
+    { href: "/admin/integrations", label: "外部連携" },
     { href: "/admin/audit", label: "監査ログ" },
   ],
 };
@@ -44,7 +45,7 @@ export function AppShell({ user, children }: { user: CurrentUser; children: Reac
           </div>
         </div>
       </header>
-      <div className="no-print bg-amber-50 py-1 text-center text-[11px] text-amber-800">デモ環境 — 表示データはすべて架空です</div>
+      {process.env.DEMO_MODE === "true" && <div className="no-print bg-amber-50 py-1 text-center text-[11px] text-amber-800">デモ環境 — 表示データはすべて架空です</div>}
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:py-8">{children}</main>
     </div>
   );

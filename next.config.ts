@@ -13,7 +13,10 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
-  serverExternalPackages: ["@prisma/client", "bcryptjs"],
+  // コンテナ（ECS Fargate 等）用: Dockerfile のビルドでは NEXT_OUTPUT=standalone を指定し、
+  // .next/standalone に最小構成のサーバーを出力する（ローカル・Vercel では通常のビルド）
+  output: process.env.NEXT_OUTPUT === "standalone" ? "standalone" : undefined,
+  serverExternalPackages: ["@prisma/client", "bcryptjs", "puppeteer-core", "@aws-sdk/client-sesv2"],
   turbopack: {
     rules: {
       "*.css": {

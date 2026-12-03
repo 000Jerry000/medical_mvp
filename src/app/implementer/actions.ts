@@ -7,6 +7,7 @@ import { audit, requireRole } from "@/lib/auth";
 import { encryptJson } from "@/lib/crypto";
 import { canManageFollowUp } from "@/lib/policy";
 import { FOLLOW_UP_LABEL, FOLLOW_UP_STATUS } from "@/lib/constants";
+import { sendExamMails } from "@/server/links";
 
 type State = { ok?: boolean; error?: string; message?: string };
 
@@ -41,18 +42,13 @@ export async function addNote(responseId: string, _: State, fd: FormData): Promi
 /** 面接指導の勧奨メールを本人に直接送信（事業者を経由しない） */
 export async function sendInterviewGuide(responseId: string) {
   const { user, r } = await loadManaged(responseId);
-  await prisma.mailLog.create({
-    data: {
-      companyId: r.companyId,
-      campaignId: r.campaignId,
-      toEmail: r.employee.user.email,
-      toName: r.employee.user.name,
-      kind: "INTERVIEW_GUIDE",
-      sentById: user.id,
-      subject: "【ストレスチェック】医師による面接指導のご案内",
-      body: `${r.employee.user.name} 様\n\nストレスチェックの結果、医師による面接指導の対象となりました。\nご希望の場合は、ストレスチェックの結果画面から「面接指導を申し出る」ボタンを押してください。\n\n※このメールは実施者（${user.name}）から本人にのみ送信しています。会社には送信されていません。`,
-    },
-  });
+  // 本人の登録アドレスにのみ、個人専用 URL 付きで送る（事業者を経由しない）
+  const sent = await sendExamMails({ campaignId: r.campaignId, kind: "INTERVIEW_GUIDE", employeeIds: [r.employeeId], actorId: user.id });
+  if (sent.error || sent.sent === 0) {
+    await prisma.followUpNote.create({ data: { responseId: r.id, authorId: user.id, bodyEnc: encryptJson(`勧奨メールを送信できませんでした（${sent.error ?? "不達・送信停止"}）。電話等で連絡してください。`) } });
+    revalidatePath(`/implementer/responses/${r.id}`);
+    return;
+  }
   if (r.followUpStatus === "TO_RECOMMEND") {
     await prisma.response.update({ where: { id: r.id }, data: { followUpStatus: "RECOMMENDED" } });
   }
