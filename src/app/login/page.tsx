@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { Logo } from "@/components/logo";
 import { LoginForm } from "./login-form";
 import { openDemoEmployeeLink } from "./actions";
 
@@ -29,8 +30,8 @@ export default async function LoginPage({ searchParams }: PageProps<"/login">) {
         <div className="space-y-4">
           <section className="rounded-2xl bg-white p-6 shadow-sm ring-1 ring-black/5 sm:p-8">
             <div className="mb-6">
-              <p className="text-xs font-semibold tracking-widest text-brand-600">STRESS CHECK CLOUD</p>
-              <h1 className="mt-1 text-2xl font-bold">管理者ログイン</h1>
+              <Logo />
+              <h1 className="mt-6 text-2xl font-bold">管理者ログイン</h1>
               <p className="mt-2 text-sm text-gray-600">実施者・実施事務従事者・運営管理者の方</p>
             </div>
             {sp.password === "updated" && (

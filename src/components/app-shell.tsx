@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { logout } from "@/app/login/actions";
 import { ROLE_LABEL } from "@/lib/constants";
 import type { CurrentUser } from "@/lib/auth";
+import { Logo } from "./logo";
 import { NavLinks } from "./nav-links";
 
 const NAV: Record<CurrentUser["role"], { href: string; label: string }[]> = {
@@ -26,9 +27,8 @@ export function AppShell({ user, children }: { user: CurrentUser; children: Reac
     <div className="flex min-h-full flex-1 flex-col">
       <header className="no-print sticky top-0 z-20 border-b border-black/5 bg-white/90 backdrop-blur">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3">
-          <Link href="/" className="flex items-center gap-2 font-bold">
-            <span className="grid h-7 w-7 place-items-center rounded-lg bg-brand-600 text-sm text-white">SC</span>
-            <span className="hidden sm:inline">ストレスチェック クラウド</span>
+          <Link href="/" aria-label="ストレスチェック クラウド ホーム">
+            <Logo compact hideNameOnMobile />
           </Link>
           <NavLinks items={NAV[user.role]} />
           <div className="ml-auto flex items-center gap-3">
