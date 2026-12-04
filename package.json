@@ -10,7 +10,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "db:push": "prisma db push --skip-generate",
-    "db:seed": "tsx --env-file=.env prisma/seed.ts",
+    "db:seed": "tsx --env-file-if-exists=.env prisma/seed.ts",
     "db:reset": "prisma db push --skip-generate && npm run db:seed",
     "setup": "prisma generate && npm run db:reset",
     "postinstall": "prisma generate",

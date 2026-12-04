@@ -14,7 +14,7 @@ if curl -s -o /dev/null "$E2E_BASE_URL/login"; then
   echo "ポート ${PORT} は既に使われています。起動中のサーバーを停止してください。" >&2
   exit 1
 fi
-npm run db:seed >/dev/null
+npm run db:seed >/dev/null || { echo "db:seed に失敗しました（DATABASE_URL を確認してください）" >&2; exit 1; }
 # 別プロセスグループで起動し、終了時にグループごと停止する（npx の子プロセスを残さない）
 setsid env DEMO_MODE=true MAIL_DRIVER=log APP_BASE_URL="$E2E_BASE_URL" PDF_RENDERER=chrome \
   npx next start -H 127.0.0.1 -p "$PORT" >"$MAIL_OUTBOX_DIR.server.log" 2>&1 &
@@ -26,6 +26,6 @@ status=0
 node scripts/e2e/e2e.mjs || status=1
 node scripts/e2e/api.mjs || status=1
 kill -- -$SERVER 2>/dev/null
-npm run db:seed >/dev/null
+npm run db:seed >/dev/null || { echo "db:seed に失敗しました（DATABASE_URL を確認してください）" >&2; exit 1; }
 echo "mail outbox: $MAIL_OUTBOX_DIR"
 exit $status
